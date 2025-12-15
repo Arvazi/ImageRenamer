@@ -10,12 +10,16 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from PIL import Image
 from tqdm import tqdm
+
+# Global flag for graceful shutdown
+_shutdown_requested = False
 
 # Supported image extensions
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tiff', '.tif'}
@@ -110,21 +114,45 @@ def get_unique_filename(base_name: str, extension: str, used_names: Set[str], di
     return candidate
 
 
+def signal_handler(signum, frame):
+    """Handle Ctrl+C gracefully."""
+    global _shutdown_requested
+    _shutdown_requested = True
+    print("\n\n⚠️  Shutdown requested... finishing current image and saving progress.")
+
+
+def setup_signal_handlers():
+    """Setup signal handlers for graceful shutdown."""
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+
 def load_checkpoint(checkpoint_path: Path) -> Dict:
     """Load progress from checkpoint file."""
-    if checkpoint_path.exists():
+    if checkpoint_path and checkpoint_path.exists():
         try:
             with open(checkpoint_path, 'r') as f:
-                return json.load(f)
-        except (json.JSONDecodeError, IOError):
-            pass
+                data = json.load(f)
+                print(f"📂 Loaded checkpoint: {len(data.get('processed', {}))} files already processed")
+                return data
+        except (json.JSONDecodeError, IOError) as e:
+            print(f"⚠️  Could not load checkpoint: {e}")
     return {'processed': {}, 'version': 1}
 
 
 def save_checkpoint(checkpoint_path: Path, data: Dict):
-    """Save progress to checkpoint file."""
-    with open(checkpoint_path, 'w') as f:
-        json.dump(data, f, indent=2)
+    """Save progress to checkpoint file (atomic write)."""
+    if not checkpoint_path:
+        return
+    
+    # Write to temp file first, then rename (atomic on most systems)
+    temp_path = checkpoint_path.with_suffix('.tmp')
+    try:
+        with open(temp_path, 'w') as f:
+            json.dump(data, f, indent=2)
+        temp_path.replace(checkpoint_path)
+    except IOError as e:
+        print(f"⚠️  Could not save checkpoint: {e}")
 
 
 def load_model(model_name: str):
@@ -235,13 +263,16 @@ def process_images(
     prompt: str,
     dry_run: bool = False,
     checkpoint_path: Optional[Path] = None,
-    verbose: bool = False
+    verbose: bool = False,
+    max_length: int = 60
 ) -> Tuple[int, int, int]:
     """
     Process all images and rename them based on AI captions.
     
     Returns: (success_count, skipped_count, error_count)
     """
+    global _shutdown_requested
+    
     # Load checkpoint if available
     checkpoint = load_checkpoint(checkpoint_path) if checkpoint_path else {'processed': {}}
     
@@ -251,20 +282,33 @@ def process_images(
     success_count = 0
     skipped_count = 0
     error_count = 0
+    interrupted = False
     
     # Results for dry-run display
     rename_plan: List[Tuple[Path, str]] = []
+    
+    # Count already processed for accurate progress
+    already_processed = sum(1 for img in images if str(img.absolute()) in checkpoint.get('processed', {}))
+    if already_processed > 0:
+        print(f"⏭️  Skipping {already_processed} already processed files")
     
     # Process images with progress bar
     pbar = tqdm(images, desc="Processing images", unit="img")
     
     for image_path in pbar:
+        # Check for shutdown request
+        if _shutdown_requested:
+            print("\n💾 Saving progress before exit...")
+            if checkpoint_path and not dry_run:
+                save_checkpoint(checkpoint_path, checkpoint)
+            interrupted = True
+            break
+        
         try:
             # Check if already processed
             image_key = str(image_path.absolute())
             if image_key in checkpoint['processed']:
                 skipped_count += 1
-                pbar.set_postfix({'status': 'skipped (already processed)'})
                 continue
             
             # Validate image can be opened
@@ -293,7 +337,7 @@ def process_images(
                 tqdm.write(f"📝 Caption for {image_path.name}: {caption}")
             
             # Sanitize filename
-            new_base = sanitize_filename(caption)
+            new_base = sanitize_filename(caption, max_length=max_length)
             extension = image_path.suffix.lower()
             
             # Get unique filename
@@ -323,6 +367,7 @@ def process_images(
                         'caption': caption
                     }
                     
+                    # Save checkpoint after each file (for resume capability)
                     if checkpoint_path:
                         save_checkpoint(checkpoint_path, checkpoint)
                     
@@ -335,17 +380,24 @@ def process_images(
             
             pbar.set_postfix({'status': 'done', 'file': new_filename[:20]})
             
-        except KeyboardInterrupt:
-            print("\n\n⚠️  Interrupted! Progress has been saved.")
-            if checkpoint_path:
-                save_checkpoint(checkpoint_path, checkpoint)
-            break
         except Exception as e:
             error_count += 1
             if verbose:
                 tqdm.write(f"❌ Error processing {image_path}: {e}")
     
     pbar.close()
+    
+    # Final checkpoint save
+    if checkpoint_path and not dry_run:
+        save_checkpoint(checkpoint_path, checkpoint)
+    
+    if interrupted:
+        print("\n" + "="*50)
+        print("⏸️  INTERRUPTED - Progress saved!")
+        print("="*50)
+        print(f"   Run again with --resume to continue from where you left off.")
+        print(f"   Checkpoint: {checkpoint_path}")
+        print("="*50)
     
     # Display dry-run results
     if dry_run and rename_plan:
@@ -486,6 +538,9 @@ Examples:
         if args.resume and checkpoint_path.exists():
             print(f"📂 Resuming from checkpoint: {checkpoint_path}")
     
+    # Setup signal handlers for graceful shutdown
+    setup_signal_handlers()
+    
     # Load model
     model_name = MODELS[args.model]
     model, processor, config = load_model(model_name)
@@ -494,7 +549,8 @@ Examples:
     print(f"\n{'🔬 DRY RUN MODE' if args.dry_run else '🚀 PROCESSING'}")
     print(f"   Model: {args.model} ({model_name})")
     print(f"   Prompt: {args.prompt[:50]}...")
-    print()
+    print(f"   Max filename length: {args.max_length} characters")
+    print("\n   Press Ctrl+C to stop and save progress.\n")
     
     success, skipped, errors = process_images(
         images=images,
@@ -504,7 +560,8 @@ Examples:
         prompt=args.prompt,
         dry_run=args.dry_run,
         checkpoint_path=checkpoint_path,
-        verbose=args.verbose
+        verbose=args.verbose,
+        max_length=args.max_length
     )
     
     # Summary
